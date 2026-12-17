@@ -1,0 +1,122 @@
+name: docker-build-push
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  # Weekly rebuild so the image picks up Alpine / Python base image security fixes
+  # even when the source did not change. 18:00 UTC Sunday = 02:00 Monday CST.
+  schedule:
+    - cron: '0 18 * * 0'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: dmrlink3
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+      - run: pytest -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # 1) Build locally first for an offline smoke test of the actual image.
+      - name: Build for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: dmrlink3:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+
+      - name: Smoke test (start with sample config, offline)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/smoke
+          cp dmrlink-SAMPLE.cfg /tmp/smoke/dmrlink.cfg
+          # Minimal rules matching SAMPLE-PEER in the sample config.
+          cat > /tmp/smoke/bridge_rules.py <<'PY'
+          BRIDGE_CONF = {'REPORT': True}
+          TRUNKS = []
+          BRIDGES = {'SMOKE': [
+              {'SYSTEM': 'SAMPLE-PEER', 'TS': 1, 'TGID': 91, 'ACTIVE': True, 'TIMEOUT': 2,
+               'TO_TYPE': 'NONE', 'ON': [91], 'OFF': [9], 'RESET': []},
+          ]}
+          PY
+          docker run -d --name dmrlink3-smoke --network none \
+            -v /tmp/smoke/dmrlink.cfg:/opt/dmrlink/confbridge/dmrlink.cfg:ro \
+            -v /tmp/smoke/bridge_rules.py:/opt/dmrlink/confbridge/confbridge_rules.py:ro \
+            dmrlink3:ci
+          sleep 3
+          docker logs dmrlink3-smoke 2>&1 | tee /tmp/smoke/run.log
+          test "$(docker inspect -f '{{.State.Running}}' dmrlink3-smoke)" = "true"
+          grep -q "SYSTEM STARTING" /tmp/smoke/run.log
+          ! grep -q "Traceback" /tmp/smoke/run.log
+          docker rm -f dmrlink3-smoke
+
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}

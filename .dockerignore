@@ -1,0 +1,17 @@
+.git
+.github
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+venv
+.venv
+tests
+dashboard
+systemd
+*.md
+# 线上配置含密钥/呼号规则，禁止进入构建上下文与镜像层
+dmrlink.cfg
+bridge_rules.py
+confbridge_rules.py
